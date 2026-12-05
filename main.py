@@ -1,295 +1,360 @@
 #!/usr/bin/env python3
-"""Undervisited Radar v2 — rank the next Roblox breakout.
+"""Undervisited Radar v2 — per-archetype k-NN breakout forecaster.
 
-Reads one snapshot (games with 14 days of daily visits) and writes the
-ranked shortlist of eligible games (visits < 25,000, younger than 60 days)
-most likely to reach 100,000 visits within the next 30 days.
+Reads one snapshot (JSON: {"snapshot_date": ..., "games": [...]}) and writes
+{"ranked": [...]} — at most 10 eligible game ids (visits < 25,000, younger
+than 60 days), likeliest breakout first. A breakout is an eligible game
+whose visits reach 100,000 within 30 days after the snapshot.
 
-Method (v2 changes vs v1)
---------------------------
-1. Candidates: eligible games younger than 60 days. In the 12 practice
-   weeks every breakout was < 60 days old; older games with spikes only
-   displace real picks.
-2. Per-archetype k-NN forecasters: a new launch (11+ days with zero
-   visits in the 14-day window) is scored by its own k-NN (k = 15,
-   sigma = 0.40) over the 222 launch practice games, using 15
-   launch-suited features (favorites/session/level driven; the slope
-   features of a launch ramp are noise, so the non-zero-window slope
-   and growth-from-first-non-zero-day features do that work instead).
-   Every other young eligible game is scored by the grower k-NN
-   (k = 40, sigma = 0.55) over the 1,231 grower practice games with
-   the v1 19-feature set. Each k-NN regression predicts log(future
-   30-day visits); P(breakout) = Phi((pred - log(100000 - visits))
-   / sigma). Splitting the archetypes is worth +0.27 LOWO over the
-   single v1 k-NN (8.88 -> 9.15 unquantized).
-3. Week-kind inference: from the established games (visits >= 25,000)
-   the median per-game log-slope and the day-13/day-0 visit ratio. A
-   no-breakout call needs BOTH signals to agree (slope < -0.018 AND
-   ratio < 0.88); if they disagree the week is treated as quiet.
-4. List-length choice: for L = 0..10 the expected score is computed
-   from the picks' P values and the inferred kind's breakout-count
-   range (quiet 2-3, normal 4-8, viral 11-18, none 0); the argmax L
-   is emitted. The quiet range narrowed from v1's 2-4 to 2-3: quiet
-   weeks have 2-4 breakouts, but the expected-score choice with the
-   wider range over-emitted on 2-breakout weeks. List length, not
-   ranking, is the biggest lever in this bounty.
-5. Compact training data: train.json stores each feature and target
-   as an integer scaled by 100 (two decimals of precision) instead of
-   a float, shrinking the dossier from 167,585 bytes to ~99 KB
-   (-41%) at a LOWO cost of ~0.06 (9.15 -> 9.09).
-
-Usage
------
-    python3 main.py                # reads MAKEFUN_INPUT_DIR/<id>.in,
-                                   # writes MAKEFUN_OUTPUT_DIR/<id>.out
-                                   # (defaults /input and /output)
-    python3 main.py in.json out.json
-
-Python 3.13, standard library only. Deterministic: fixed tie-breaks,
-no randomness, no wall-clock or environment dependence in the output.
+Model: distance-weighted k-NN regression over the practice weeks, predicting
+log(future 30-day visits) from 14-day history features, split by archetype —
+new launches (11+ zero days) get their own small, favorites-driven model,
+steady growers get the full 19-feature model. P(breakout) is the normal CDF
+of the predicted log-visits against log(100000 - visits). The week kind is
+inferred from the established games' drift (none/quiet/normal/viral) and
+sets the expected breakout count, which picks the list length by expected
+DCG score. Python 3.13 stdlib only, no network, deterministic.
 """
+
 import json
 import math
 import os
 import sys
 from operator import mul
 
-MAX_VISITS = 25000
+ELIGIBLE_MAX = 25000
+BREAKOUT_TARGET = 100000
 MAX_AGE = 60
-BREAKOUT = 100000
 LAUNCH_ZEROS = 11
 
-W = [1.0 / math.log2(i + 2) for i in range(10)]
-KB = {"quiet": (2, 3), "normal": (4, 5, 6, 7, 8),
-      "viral": tuple(range(11, 19)), "none": (0,)}
+K_GROW, SIGMA_GROW = 40, 0.55
+K_LAUNCH, SIGMA_LAUNCH = 15, 0.40
 
-GROW_FEATS = ["log_last7", "log_recent3", "slope", "slope7", "slope_ma3",
-              "slope_ma3_7", "log_ratio", "log_r3", "fav", "session",
-              "log_age", "age_lt30", "zeros", "mono", "last3_vs_max7",
-              "spike", "accel", "growth_x_level", "fav_x_slope"]
-LAUNCH_FEATS = ["log_last7", "log_recent3", "fav", "session", "log_age",
-                "zeros", "mono", "spike", "slope_nz", "growth_nz",
-                "fav_x_launch", "last3share", "log_first_nz_val",
-                "log_ratio", "log_r3"]
-# (k, sigma) per archetype.
-PARAMS = {"launch": (15, 0.40), "grow": (40, 0.55)}
+# Expected breakout-count ranges per week kind (from the practice weeks).
+KB = {
+    "none": (0,),
+    "quiet": (2, 3),
+    "normal": (4, 5, 6, 7, 8),
+    "viral": tuple(range(11, 19)),
+}
+
+# Rank weights w_i = 1/log2(i+1); W[k] is their cumulative sum.
+W = [0.0]
+for _i in range(1, 19):
+    W.append(W[-1] + 1.0 / math.log2(_i + 1))
 
 
-def log_slope(vals):
-    pts = [(i, math.log(v)) for i, v in enumerate(vals) if v > 0]
-    if len(pts) < 2:
+def _median(vals):
+    s = sorted(vals)
+    n = len(s)
+    if n == 0:
         return 0.0
-    n = len(pts)
-    mx = sum(p[0] for p in pts) / n
-    my = sum(p[1] for p in pts) / n
-    den = sum((p[0] - mx) ** 2 for p in pts)
-    return sum((p[0] - mx) * (p[1] - my) for p in pts) / den if den else 0.0
+    if n % 2:
+        return s[n // 2]
+    return 0.5 * (s[n // 2 - 1] + s[n // 2])
 
 
-def ma3(d):
-    return [sum(d[max(0, i - 1):i + 2]) / len(d[max(0, i - 1):i + 2])
-            for i in range(len(d))]
+def _ls_slope(ys):
+    """Least-squares slope of ys against 0..n-1."""
+    n = len(ys)
+    if n < 2:
+        return 0.0
+    sx = n * (n - 1) / 2.0
+    sxx = (n - 1) * n * (2 * n - 1) / 6.0
+    sy = sum(ys)
+    sxy = sum(i * y for i, y in enumerate(ys))
+    den = n * sxx - sx * sx
+    if den == 0.0:
+        return 0.0
+    return (n * sxy - sx * sy) / den
 
 
-def feats(g):
-    """Feature dict of one game's 14-day history (superset for both groups)."""
-    d = g["daily_visits"]
+def _ls_slope_xy(xs, ys):
+    """Least-squares slope of ys against the given xs."""
+    n = len(xs)
+    if n < 2:
+        return 0.0
+    sx = sum(xs)
+    sy = sum(ys)
+    sxx = sum(x * x for x in xs)
+    sxy = sum(x * y for x, y in zip(xs, ys))
+    den = n * sxx - sx * sx
+    if den == 0.0:
+        return 0.0
+    return (n * sxy - sx * sy) / den
+
+
+def game_stats(g):
+    """Shared per-game quantities from the 14-day (or 7-day) history."""
+    d = [float(x) for x in g["daily_visits"]]
     n = len(d)
-    last7 = sum(d[-7:]) / 7
-    first7 = sum(d[:7]) / 7
-    recent3 = sum(d[-3:]) / 3
-    age = g["days_since_release"]
-    nz = [i for i, v in enumerate(d) if v > 0]
-    nnz = len(nz)
-    m3 = ma3(d)
-    mono = sum(1 for i in range(1, n) if m3[i] >= m3[i - 1]) / max(1, n - 1)
-    first3nz = (sum(d[i] for i in nz[:3]) / max(1, min(3, nnz))
-                if nnz else 0.0)
-    f = {
-        "log_last7": math.log(max(1, last7)),
-        "log_recent3": math.log(max(1, recent3)),
-        "slope": log_slope(d),
-        "slope7": log_slope(d[-7:]),
-        "slope_ma3": log_slope(m3),
-        "slope_ma3_7": log_slope(m3[-7:]),
-        "log_ratio": math.log(max(0.02, last7 / max(1, first7))),
-        "log_r3": math.log(max(0.02, recent3 / max(1, sum(d[:3]) / 3))),
-        "fav": g["favorites"] / max(1, g["visits"]),
-        "session": g["avg_session_min"],
-        "log_age": math.log(max(1, age)),
-        "age_lt30": 1.0 if age < 30 else 0.0,
-        "zeros": sum(1 for v in d if v == 0),
+    logd = [math.log1p(x) for x in d]
+    last7 = sum(d[-7:])
+    last3 = sum(d[-3:])
+    first7 = sum(d[:7])
+    first3 = sum(d[:3])
+    total = sum(d)
+    zeros = sum(1 for x in d if x == 0.0)
+    nz = [i for i, x in enumerate(d) if x > 0.0]
+    slope = _ls_slope(logd)
+    slope7 = _ls_slope(logd[-7:])
+    # 3-day moving average of log-daily, and its slopes.
+    ma = []
+    for i in range(n - 2):
+        ma.append((logd[i] + logd[i + 1] + logd[i + 2]) / 3.0)
+    slope_ma3 = _ls_slope(ma)
+    slope_ma3_7 = _ls_slope(ma[-7:])
+    # Smoothed (3-day centred) log-daily, for the monotonicity share.
+    sm = []
+    for i in range(n):
+        lo = i - 1 if i > 0 else 0
+        hi = i + 2 if i + 2 <= n else n
+        sm.append(sum(logd[lo:hi]) / (hi - lo))
+    mono = 0.0
+    if n >= 2:
+        mono = sum(1 for i in range(n - 1) if sm[i + 1] >= sm[i]) / (n - 1)
+    slope_nz = 0.0
+    if len(nz) >= 2:
+        slope_nz = _ls_slope_xy([float(i) for i in nz], [logd[i] for i in nz])
+    first_nz = [d[i] for i in nz[:3]]
+    growth_nz = 0.0
+    if first_nz:
+        growth_nz = math.log1p(last3 / (sum(first_nz) / len(first_nz)))
+    return {
+        "d": d,
+        "n": n,
+        "log_last7": math.log1p(last7),
+        "log_recent3": math.log1p(last3),
+        "slope": slope,
+        "slope7": slope7,
+        "slope_ma3": slope_ma3,
+        "slope_ma3_7": slope_ma3_7,
+        "log_ratio": math.log((last7 + 1.0) / (first7 + 1.0)),
+        "log_r3": math.log((last3 + 1.0) / (first3 + 1.0)),
+        "fav": g["favorites"] / max(g["visits"], 1),
+        "session": float(g["avg_session_min"]),
+        "log_age": math.log1p(g["days_since_release"]),
+        "age_lt30": 1.0 if g["days_since_release"] < 30 else 0.0,
+        "zeros": float(zeros),
         "mono": mono,
-        "last3_vs_max7": recent3 / max(1, max(d[-7:])),
-        "spike": max(d) / max(1, sum(d) / n),
-        "slope_nz": log_slope([d[i] for i in nz]) if nnz >= 2 else 0.0,
-        "growth_nz": math.log(max(0.02, recent3 / max(1, first3nz))),
-        "last3share": sum(d[-3:]) / max(1, sum(d)),
-        "log_first_nz_val": math.log(max(1, d[nz[0]])) if nz else 0.0,
+        "last3_vs_max7": last3 / max(d[-7:]) if d[-7:] and max(d[-7:]) > 0 else 0.0,
+        "spike": (max(d) / (total / n)) if n and total > 0 else 0.0,
+        "accel": slope7 - slope,
+        "growth_x_level": slope_ma3 * math.log1p(last7),
+        "fav_x_slope": (g["favorites"] / max(g["visits"], 1)) * slope,
+        "slope_nz": slope_nz,
+        "growth_nz": growth_nz,
+        "fav_x_launch": (g["favorites"] / max(g["visits"], 1))
+        * (1.0 if g["days_since_release"] <= 4 else 0.0),
+        "last3share": last3 / total if total > 0 else 0.0,
+        "log_first_nz_val": math.log1p(d[nz[0]]) if nz else 0.0,
     }
-    # Interactions: sustained acceleration and staying power x growth.
-    f["accel"] = f["slope7"] - f["slope"]
-    f["growth_x_level"] = f["slope_ma3"] * f["log_last7"]
-    f["fav_x_slope"] = f["fav"] * f["slope_ma3"]
-    f["fav_x_launch"] = f["fav"] * (1.0 if f["zeros"] >= LAUNCH_ZEROS else 0.0)
-    return f
 
 
-def drift_of(snap):
-    """Established games' drift: (day-13/day-0 ratio, last-3/first-3 ratio)."""
-    est = [g for g in snap["games"] if g["visits"] >= MAX_VISITS]
-    if not est:
-        return 1.0, 1.0
-    d0 = sum(g["daily_visits"][0] for g in est)
-    d13 = sum(g["daily_visits"][-1] for g in est)
-    f3 = sum(sum(g["daily_visits"][:3]) for g in est)
-    l3 = sum(sum(g["daily_visits"][-3:]) for g in est)
-    return d13 / max(1, d0), l3 / max(1, f3)
+def features_grow(g):
+    """19-feature vector for steady growers (v1 FEATS2 order)."""
+    s = game_stats(g)
+    return [
+        s["log_last7"],
+        s["log_recent3"],
+        s["slope"],
+        s["slope7"],
+        s["slope_ma3"],
+        s["slope_ma3_7"],
+        s["log_ratio"],
+        s["log_r3"],
+        s["fav"],
+        s["session"],
+        s["log_age"],
+        s["age_lt30"],
+        s["zeros"],
+        s["mono"],
+        s["last3_vs_max7"],
+        s["spike"],
+        s["accel"],
+        s["growth_x_level"],
+        s["fav_x_slope"],
+    ]
 
 
-def kind_probs(d13, l3, med_slope):
-    """Week-kind probabilities from the established games' drift.
-
-    Practice weeks (3 per kind): none d13 0.81-0.82 / slope -0.022..-0.025;
-    quiet 0.93-1.03 / -0.012..-0.003; normal 1.02-1.21 / -0.0002..+0.003;
-    viral 1.36-1.71 / +0.026..+0.027. A no-breakout call needs BOTH
-    signals to agree (slope < -0.018 AND d13 < 0.88); if they disagree
-    the week is treated as quiet (short list, never empty).
-    """
-    if med_slope < -0.018 and d13 < 0.88:
-        return {"none": 0.94, "quiet": 0.06}
-    if med_slope < -0.018:
-        return {"quiet": 0.75, "normal": 0.22, "none": 0.03}
-    if med_slope > 0.015:
-        return {"viral": 0.92, "normal": 0.08}
-    if l3 < 1.0 and d13 < 1.05:
-        return {"quiet": 0.75, "normal": 0.22, "none": 0.03}
-    if l3 < 1.20 and d13 < 1.28:
-        return {"normal": 0.72, "quiet": 0.25, "viral": 0.03}
-    return {"normal": 0.55, "viral": 0.40, "quiet": 0.05}
-
-
-def expected_score(probs, length, kp):
-    """Expected checker score of emitting the top `length` picks."""
-    if length == 0:
-        return kp.get("none", 0.0)
-    gain = sum(probs[i] * W[i] for i in range(min(length, len(probs))))
-    denom = 0.0
-    for kind, pk in kp.items():
-        for b in KB[kind]:
-            denom += pk / len(KB[kind]) * sum(W[:max(length, min(b, 10))])
-    return gain / max(denom, 1e-9)
+def features_launch(g):
+    """15-feature vector for new launches (favorites-driven, non-zero window)."""
+    s = game_stats(g)
+    return [
+        s["log_last7"],
+        s["log_recent3"],
+        s["fav"],
+        s["session"],
+        s["log_age"],
+        s["zeros"],
+        s["mono"],
+        s["spike"],
+        s["slope_nz"],
+        s["growth_nz"],
+        s["fav_x_launch"],
+        s["last3share"],
+        s["log_first_nz_val"],
+        s["log_ratio"],
+        s["log_r3"],
+    ]
 
 
-def phi(z):
-    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+def load_model(path):
+    """train.json: {"launch": {"mean","std","rows"}, "grow": {...}}; rows are
+    int-scaled (x100) feature vectors with the int-scaled target last."""
+    with open(path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    model = {}
+    for part in ("launch", "grow"):
+        blk = raw[part]
+        mean = blk["mean"]
+        std = [s if s != 0.0 else 1.0 for s in blk["std"]]
+        rows = []
+        norms = []
+        targets = []
+        for r in blk["rows"]:
+            feats = [v / 100.0 for v in r[:-1]]
+            z = [(x - m) / s for x, m, s in zip(feats, mean, std)]
+            rows.append(z)
+            norms.append(sum(v * v for v in z))
+            targets.append(r[-1] / 100.0)
+        model[part] = (rows, norms, targets)
+    return model
 
 
-def resolve_paths(argv):
-    """Return (input_path, output_path) from argv or the MAKEFUN env."""
-    if len(argv) >= 3:
-        return argv[1], argv[2]
-    if len(argv) == 2:
-        return argv[1], argv[1] + ".out"
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
-    if not names:
-        raise SystemExit("no .in file in %s" % in_dir)
-    case = names[0][:-3]
-    return os.path.join(in_dir, names[0]), os.path.join(out_dir, case + ".out")
+def _standardise(feats, mean, std):
+    return [(x - m) / s for x, m, s in zip(feats, mean, std)]
 
 
-def load_group(model, key, feat_names):
-    """Standardised training rows for one archetype.
+def knn_prob(q, part, k, sigma, need_log):
+    """Distance-weighted k-NN regression of log future visits, then the
+    normal CDF against log(100000 - visits)."""
+    rows, norms, targets = part
+    q2 = sum(v * v for v in q)
+    dists = []
+    for row, rn in zip(rows, norms):
+        d2 = q2 + rn - 2.0 * sum(map(mul, q, row))
+        dists.append(d2 if d2 > 0.0 else 0.0)
+    order = sorted(range(len(dists)), key=dists.__getitem__)[:k]
+    num = 0.0
+    den = 0.0
+    for j in order:
+        w = 1.0 / (dists[j] + 0.5)
+        num += w * targets[j]
+        den += w
+    pred = num / den if den else 0.0
+    return 0.5 * (1.0 + math.erf((pred - need_log) / (sigma * math.sqrt(2.0))))
 
-    Rows are stored as integers scaled by model['scale'] (two decimals
-    of precision); mu/sd are plain floats. Returns (train, mu, sd).
-    """
-    grp = model[key]
-    scale = model["scale"]
-    mu, sd = grp["mu"], grp["sd"]
-    train = []
-    for r in grp["rows"]:
-        x = tuple((r[j] / scale - mu[j]) / sd[j]
-                  for j in range(len(feat_names)))
-        train.append((x, r[-1] / scale, sum(v * v for v in x)))
-    return train, mu, sd
 
-
-def main(argv):
-    in_path, out_path = resolve_paths(argv)
-    here = os.path.dirname(os.path.abspath(__file__))
-    with open(os.path.join(here, "train.json"), encoding="utf-8") as fh:
-        model = json.load(fh)
-    launch_train, launch_mu, launch_sd = load_group(model, "launch", LAUNCH_FEATS)
-    grow_train, grow_mu, grow_sd = load_group(model, "grow", GROW_FEATS)
-
-    with open(in_path, encoding="utf-8") as fh:
-        snap = json.load(fh)
-    games = snap["games"]
-    d13, l3 = drift_of(snap)
-    est = [g for g in games if g["visits"] >= MAX_VISITS]
-    if est:
-        slopes = sorted(log_slope(g["daily_visits"]) for g in est)
-        m = len(slopes)
-        med_slope = (slopes[m // 2] if m % 2 else
-                     (slopes[m // 2 - 1] + slopes[m // 2]) / 2.0)
-    else:
-        med_slope = 0.0
-    kp = kind_probs(d13, l3, med_slope)
-
-    cand = []
+def week_kind(games):
+    """Infer the week kind from the established games' (visits >= 25k)
+    median log-slope and total day-13/day-0 visit ratio (sum of day-13
+    visits over sum of day-0 visits across the established games)."""
+    slopes = []
+    d0_total = 0.0
+    d13_total = 0.0
     for g in games:
-        if g["visits"] >= MAX_VISITS or g["days_since_release"] >= MAX_AGE:
+        if g["visits"] < ELIGIBLE_MAX:
             continue
-        f = feats(g)
-        if f["zeros"] >= LAUNCH_ZEROS:
-            train, feat_names = launch_train, LAUNCH_FEATS
-            mu, sd = launch_mu, launch_sd
-            k, sigma = PARAMS["launch"]
+        d = g["daily_visits"]
+        logd = [math.log1p(x) for x in d]
+        slopes.append(_ls_slope(logd))
+        d0_total += d[0]
+        d13_total += d[-1]
+    if not slopes:
+        return "quiet"
+    med_slope = _median(slopes)
+    ratio = d13_total / d0_total if d0_total > 0 else 0.0
+    # A no-breakout call needs BOTH drift signals to agree.
+    if med_slope < -0.018 and ratio < 0.88:
+        return "none"
+    if ratio >= 1.25:
+        return "viral"
+    # Quiet vs normal: the ratio separates most weeks, but the median
+    # slope is a second, structurally independent signal — quiet weeks
+    # drift down (median slope <= -0.003) while normal weeks are flat
+    # (median slope >= -0.0002), so either signal calling normal wins.
+    if ratio >= 1.05 or med_slope > -0.0015:
+        return "normal"
+    return "quiet"
+
+
+def rank_games(games, model, raw_model):
+    """Return the ranked list of game ids for one snapshot."""
+    kind = week_kind(games)
+    if kind == "none":
+        return []
+    scored = []
+    for g in games:
+        if g["visits"] >= ELIGIBLE_MAX:
+            continue
+        if g["days_since_release"] >= MAX_AGE:
+            continue
+        zeros = sum(1 for x in g["daily_visits"] if x == 0)
+        need_log = math.log(BREAKOUT_TARGET - g["visits"])
+        if zeros >= LAUNCH_ZEROS:
+            feats = features_launch(g)
+            mean = raw_model["launch"]["mean"]
+            std = raw_model["launch"]["std"]
+            q = _standardise(feats, mean, std)
+            p = knn_prob(q, model["launch"], K_LAUNCH, SIGMA_LAUNCH, need_log)
         else:
-            train, feat_names = grow_train, GROW_FEATS
-            mu, sd = grow_mu, grow_sd
-            k, sigma = PARAMS["grow"]
-        x = tuple((f[kk] - mu[j]) / sd[j]
-                  for j, kk in enumerate(feat_names))
-        xn = sum(v * v for v in x)
-        # Distance-weighted k-NN regression; dist^2 = |x|^2 + |t|^2 - 2 x.t
-        dists = []
-        for tx, ty, tn in train:
-            dists.append((xn + tn - 2.0 * sum(map(mul, x, tx)), ty))
-        dists.sort(key=lambda t: t[0])
-        num = den = 0.0
-        for dist, ty in dists[:k]:
-            wgt = 1.0 / (dist + 0.5)
-            num += wgt * ty
-            den += wgt
-        pred = num / den
-        need = math.log(max(1, BREAKOUT - g["visits"]))
-        cand.append((phi((pred - need) / sigma), g["id"]))
-    # Highest P first; game id breaks ties deterministically.
-    cand.sort(key=lambda c: (-c[0], c[1]))
-    probs = [c[0] for c in cand]
-    best_l = max(range(0, min(10, len(cand)) + 1),
-                 key=lambda L: expected_score(probs, L, kp))
-    ranked = [c[1] for c in cand[:best_l]]
-    # Defensive: only eligible, unique, at most 10 ids.
-    seen = set()
-    clean = []
-    eligible = {g["id"] for g in games if g["visits"] < MAX_VISITS}
-    for gid in ranked:
-        if gid in eligible and gid not in seen:
-            seen.add(gid)
-            clean.append(gid)
-    out_dir = os.path.dirname(out_path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as fh:
-        json.dump({"ranked": clean[:10]}, fh)
-        fh.write("\n")
-    return 0
+            feats = features_grow(g)
+            mean = raw_model["grow"]["mean"]
+            std = raw_model["grow"]["std"]
+            q = _standardise(feats, mean, std)
+            p = knn_prob(q, model["grow"], K_GROW, SIGMA_GROW, need_log)
+        scored.append((p, g["id"]))
+    # Highest P first; ties break by id so the output is deterministic.
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    kb = KB[kind]
+    best_l = 0
+    best_s = -1.0
+    top = min(10, len(scored))
+    for length in range(1, top + 1):
+        num = 0.0
+        for i in range(length):
+            num += scored[i][0] * (W[i + 1] - W[i])
+        den = sum(W[length if length > b else b] for b in kb) / len(kb)
+        s = num / den if den else 0.0
+        if s > best_s + 1e-12:
+            best_s = s
+            best_l = length
+    return [gid for _, gid in scored[:best_l]]
+
+
+def resolve_io():
+    """Input/output paths: argv pair, then MAKEFUN_*_DIR mounts, else stdio."""
+    if len(sys.argv) >= 3:
+        return sys.argv[1], sys.argv[2], False
+    idir = os.environ.get("MAKEFUN_INPUT_DIR")
+    odir = os.environ.get("MAKEFUN_OUTPUT_DIR")
+    if idir and odir:
+        names = sorted(f for f in os.listdir(idir) if f.endswith(".in"))
+        name = names[0]
+        return os.path.join(idir, name), os.path.join(odir, name[:-3] + ".out"), False
+    return None, None, True
+
+
+def main():
+    inp, outp, use_stdio = resolve_io()
+    if use_stdio:
+        snap = json.load(sys.stdin)
+    else:
+        with open(inp, "r", encoding="utf-8") as f:
+            snap = json.load(f)
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "train.json"), "r", encoding="utf-8") as f:
+        raw_model = json.load(f)
+    model = load_model(os.path.join(here, "train.json"))
+    ranked = rank_games(snap["games"], model, raw_model)
+    text = json.dumps({"ranked": ranked}) + "\n"
+    if use_stdio:
+        sys.stdout.write(text)
+    else:
+        with open(outp, "w", encoding="utf-8") as f:
+            f.write(text)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    main()
