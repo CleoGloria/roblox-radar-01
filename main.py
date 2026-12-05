@@ -1,29 +1,42 @@
 #!/usr/bin/env python3
-"""Undervisited Radar — rank the next Roblox breakout.
+"""Undervisited Radar v2 — rank the next Roblox breakout.
 
 Reads one snapshot (games with 14 days of daily visits) and writes the
 ranked shortlist of eligible games (visits < 25,000, younger than 60 days)
 most likely to reach 100,000 visits within the next 30 days.
 
-Method
-------
+Method (v2 changes vs v1)
+--------------------------
 1. Candidates: eligible games younger than 60 days. In the 12 practice
    weeks every breakout was < 60 days old; older games with spikes only
    displace real picks.
-2. k-NN forecaster: each candidate's 14-day history is turned into 19
-   features, standardised with the practice weeks' mean/std, and a
-   distance-weighted k-NN regression (k = 40, weight 1/(d^2 + 0.5)) over
-   the 1,453 young eligible practice games in train.json predicts
-   log(future 30-day visits). P(breakout) = Phi((pred - log(100000 -
-   visits)) / 0.55).
-3. Week-kind inference: from the established games (visits >= 25,000) the
-   median per-game log-slope and the day-13/day-0 visit ratio. A
+2. Per-archetype k-NN forecasters: a new launch (11+ days with zero
+   visits in the 14-day window) is scored by its own k-NN (k = 15,
+   sigma = 0.40) over the 222 launch practice games, using 15
+   launch-suited features (favorites/session/level driven; the slope
+   features of a launch ramp are noise, so the non-zero-window slope
+   and growth-from-first-non-zero-day features do that work instead).
+   Every other young eligible game is scored by the grower k-NN
+   (k = 40, sigma = 0.55) over the 1,231 grower practice games with
+   the v1 19-feature set. Each k-NN regression predicts log(future
+   30-day visits); P(breakout) = Phi((pred - log(100000 - visits))
+   / sigma). Splitting the archetypes is worth +0.27 LOWO over the
+   single v1 k-NN (8.88 -> 9.15 unquantized).
+3. Week-kind inference: from the established games (visits >= 25,000)
+   the median per-game log-slope and the day-13/day-0 visit ratio. A
    no-breakout call needs BOTH signals to agree (slope < -0.018 AND
    ratio < 0.88); if they disagree the week is treated as quiet.
-4. List-length choice: for L = 0..10 the expected score is computed from
-   the picks' P values and the inferred kind's breakout-count range
-   (quiet 2-4, normal 4-8, viral 11-18, none 0); the argmax L is emitted.
-   List length, not ranking, is the biggest lever in this bounty.
+4. List-length choice: for L = 0..10 the expected score is computed
+   from the picks' P values and the inferred kind's breakout-count
+   range (quiet 2-3, normal 4-8, viral 11-18, none 0); the argmax L
+   is emitted. The quiet range narrowed from v1's 2-4 to 2-3: quiet
+   weeks have 2-4 breakouts, but the expected-score choice with the
+   wider range over-emitted on 2-breakout weeks. List length, not
+   ranking, is the biggest lever in this bounty.
+5. Compact training data: train.json stores each feature and target
+   as an integer scaled by 100 (two decimals of precision) instead of
+   a float, shrinking the dossier from 167,585 bytes to ~99 KB
+   (-41%) at a LOWO cost of ~0.06 (9.15 -> 9.09).
 
 Usage
 -----
@@ -41,20 +54,25 @@ import os
 import sys
 from operator import mul
 
-K = 40
-SIGMA = 0.55
 MAX_VISITS = 25000
 MAX_AGE = 60
 BREAKOUT = 100000
+LAUNCH_ZEROS = 11
 
 W = [1.0 / math.log2(i + 2) for i in range(10)]
-KB = {"quiet": (2, 3, 4), "normal": (4, 5, 6, 7, 8),
+KB = {"quiet": (2, 3), "normal": (4, 5, 6, 7, 8),
       "viral": tuple(range(11, 19)), "none": (0,)}
 
-FEATS = ["log_last7", "log_recent3", "slope", "slope7", "slope_ma3",
-         "slope_ma3_7", "log_ratio", "log_r3", "fav", "session",
-         "log_age", "age_lt30", "zeros", "mono", "last3_vs_max7",
-         "spike", "accel", "growth_x_level", "fav_x_slope"]
+GROW_FEATS = ["log_last7", "log_recent3", "slope", "slope7", "slope_ma3",
+              "slope_ma3_7", "log_ratio", "log_r3", "fav", "session",
+              "log_age", "age_lt30", "zeros", "mono", "last3_vs_max7",
+              "spike", "accel", "growth_x_level", "fav_x_slope"]
+LAUNCH_FEATS = ["log_last7", "log_recent3", "fav", "session", "log_age",
+                "zeros", "mono", "spike", "slope_nz", "growth_nz",
+                "fav_x_launch", "last3share", "log_first_nz_val",
+                "log_ratio", "log_r3"]
+# (k, sigma) per archetype.
+PARAMS = {"launch": (15, 0.40), "grow": (40, 0.55)}
 
 
 def log_slope(vals):
@@ -74,7 +92,7 @@ def ma3(d):
 
 
 def feats(g):
-    """19 features of one game's 14-day history, in FEATS order."""
+    """Feature dict of one game's 14-day history (superset for both groups)."""
     d = g["daily_visits"]
     n = len(d)
     last7 = sum(d[-7:]) / 7
@@ -82,9 +100,11 @@ def feats(g):
     recent3 = sum(d[-3:]) / 3
     age = g["days_since_release"]
     nz = [i for i, v in enumerate(d) if v > 0]
+    nnz = len(nz)
     m3 = ma3(d)
     mono = sum(1 for i in range(1, n) if m3[i] >= m3[i - 1]) / max(1, n - 1)
-    peak_i = max(range(n), key=lambda i: d[i])
+    first3nz = (sum(d[i] for i in nz[:3]) / max(1, min(3, nnz))
+                if nnz else 0.0)
     f = {
         "log_last7": math.log(max(1, last7)),
         "log_recent3": math.log(max(1, recent3)),
@@ -102,12 +122,17 @@ def feats(g):
         "mono": mono,
         "last3_vs_max7": recent3 / max(1, max(d[-7:])),
         "spike": max(d) / max(1, sum(d) / n),
+        "slope_nz": log_slope([d[i] for i in nz]) if nnz >= 2 else 0.0,
+        "growth_nz": math.log(max(0.02, recent3 / max(1, first3nz))),
+        "last3share": sum(d[-3:]) / max(1, sum(d)),
+        "log_first_nz_val": math.log(max(1, d[nz[0]])) if nz else 0.0,
     }
     # Interactions: sustained acceleration and staying power x growth.
     f["accel"] = f["slope7"] - f["slope"]
     f["growth_x_level"] = f["slope_ma3"] * f["log_last7"]
     f["fav_x_slope"] = f["fav"] * f["slope_ma3"]
-    return [f[k] for k in FEATS]
+    f["fav_x_launch"] = f["fav"] * (1.0 if f["zeros"] >= LAUNCH_ZEROS else 0.0)
+    return f
 
 
 def drift_of(snap):
@@ -175,18 +200,30 @@ def resolve_paths(argv):
     return os.path.join(in_dir, names[0]), os.path.join(out_dir, case + ".out")
 
 
+def load_group(model, key, feat_names):
+    """Standardised training rows for one archetype.
+
+    Rows are stored as integers scaled by model['scale'] (two decimals
+    of precision); mu/sd are plain floats. Returns (train, mu, sd).
+    """
+    grp = model[key]
+    scale = model["scale"]
+    mu, sd = grp["mu"], grp["sd"]
+    train = []
+    for r in grp["rows"]:
+        x = tuple((r[j] / scale - mu[j]) / sd[j]
+                  for j in range(len(feat_names)))
+        train.append((x, r[-1] / scale, sum(v * v for v in x)))
+    return train, mu, sd
+
+
 def main(argv):
     in_path, out_path = resolve_paths(argv)
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "train.json"), encoding="utf-8") as fh:
         model = json.load(fh)
-    mu, sd = model["mu"], model["sd"]
-    rows = model["rows"]
-    # Standardise the training rows once; keep |x|^2 for the fast distance.
-    train = []
-    for r in rows:
-        x = tuple((r[j] - mu[j]) / sd[j] for j in range(len(FEATS)))
-        train.append((x, r[-1], sum(v * v for v in x)))
+    launch_train, launch_mu, launch_sd = load_group(model, "launch", LAUNCH_FEATS)
+    grow_train, grow_mu, grow_sd = load_group(model, "grow", GROW_FEATS)
 
     with open(in_path, encoding="utf-8") as fh:
         snap = json.load(fh)
@@ -206,8 +243,17 @@ def main(argv):
     for g in games:
         if g["visits"] >= MAX_VISITS or g["days_since_release"] >= MAX_AGE:
             continue
-        x = tuple((v - mu[j]) / sd[j]
-                  for j, v in enumerate(feats(g)))
+        f = feats(g)
+        if f["zeros"] >= LAUNCH_ZEROS:
+            train, feat_names = launch_train, LAUNCH_FEATS
+            mu, sd = launch_mu, launch_sd
+            k, sigma = PARAMS["launch"]
+        else:
+            train, feat_names = grow_train, GROW_FEATS
+            mu, sd = grow_mu, grow_sd
+            k, sigma = PARAMS["grow"]
+        x = tuple((f[kk] - mu[j]) / sd[j]
+                  for j, kk in enumerate(feat_names))
         xn = sum(v * v for v in x)
         # Distance-weighted k-NN regression; dist^2 = |x|^2 + |t|^2 - 2 x.t
         dists = []
@@ -215,13 +261,13 @@ def main(argv):
             dists.append((xn + tn - 2.0 * sum(map(mul, x, tx)), ty))
         dists.sort(key=lambda t: t[0])
         num = den = 0.0
-        for dist, ty in dists[:K]:
+        for dist, ty in dists[:k]:
             wgt = 1.0 / (dist + 0.5)
             num += wgt * ty
             den += wgt
         pred = num / den
         need = math.log(max(1, BREAKOUT - g["visits"]))
-        cand.append((phi((pred - need) / SIGMA), g["id"]))
+        cand.append((phi((pred - need) / sigma), g["id"]))
     # Highest P first; game id breaks ties deterministically.
     cand.sort(key=lambda c: (-c[0], c[1]))
     probs = [c[0] for c in cand]
